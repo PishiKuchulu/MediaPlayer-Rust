@@ -1,0 +1,23 @@
+{
+  "name": "mpr",
+  "private": true,
+  "version": "0.3.0",
+  "description": "MPR (Media Player Rust) — Ultra-lightweight Windows 11-style Media Player built with Rust & Tauri v2",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "test": "node --test tests/frontend.test.mjs",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-dialog": "^2.2.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.7",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}
