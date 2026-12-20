@@ -4,7 +4,7 @@ use lofty::prelude::Accessor;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
 use walkdir::WalkDir;
 
@@ -957,17 +957,221 @@ fn export_playlist(path: String, name: String, items: Vec<MediaItem>) -> Result<
 // OS Integration: CLI Args, Explorer Reveal, Recycle Bin Delete, Screenshots, Theme
 // ============================================================================
 
-#[tauri::command]
-fn get_startup_files(app: AppHandle) -> Vec<MediaItem> {
+fn collect_media_items_from_args<I, S>(app: &AppHandle, args: I) -> Vec<MediaItem>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let mut items = Vec::new();
-    for arg in std::env::args().skip(1) {
-        let p = Path::new(&arg);
+    for arg in args {
+        let raw = arg.as_ref().trim();
+        if raw.is_empty() || raw.starts_with('-') {
+            continue;
+        }
+        let p = Path::new(raw);
         if let Some(item) = build_media_item(p) {
-            authorize_media_file(&app, p);
+            authorize_media_file(app, p);
             items.push(item);
         }
     }
     items
+}
+
+#[tauri::command]
+fn get_startup_files(app: AppHandle) -> Vec<MediaItem> {
+    collect_media_items_from_args(&app, std::env::args().skip(1))
+}
+
+#[cfg(target_os = "windows")]
+fn run_reg_add(args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("reg.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("Failed to launch reg.exe: {e}"))?;
+    if !status.success() {
+        return Err(format!("reg.exe exited with status {status}"));
+    }
+    Ok(())
+}
+
+/// Registers MPR as a media handler in HKCU (no Administrator privileges required).
+/// Makes MPR appear in Windows "Open with" and Settings -> Default Apps even for Portable builds.
+#[tauri::command]
+fn register_file_associations() -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Cannot resolve current executable path: {e}"))?;
+        let exe_clean = strip_win_verbatim_prefix(&exe);
+        let exe_str = exe_clean.to_string_lossy().to_string();
+        let exe_name = exe_clean
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("MPR.exe")
+            .to_string();
+        let open_cmd = format!("\"{exe_str}\" \"%1\"");
+        let icon_val = format!("\"{exe_str}\",0");
+
+        // 1. ProgID: HKCU\Software\Classes\MPR.MediaFile
+        run_reg_add(&[
+            "add",
+            r"HKCU\Software\Classes\MPR.MediaFile",
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "MPR Media File",
+            "/f",
+        ])?;
+        run_reg_add(&[
+            "add",
+            r"HKCU\Software\Classes\MPR.MediaFile\DefaultIcon",
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &icon_val,
+            "/f",
+        ])?;
+        run_reg_add(&[
+            "add",
+            r"HKCU\Software\Classes\MPR.MediaFile\shell\open\command",
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &open_cmd,
+            "/f",
+        ])?;
+
+        // 2. Applications\<exeName>
+        let app_key = format!(r"HKCU\Software\Classes\Applications\{exe_name}");
+        run_reg_add(&[
+            "add",
+            &app_key,
+            "/v",
+            "FriendlyAppName",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "MPR (Media Player Rust)",
+            "/f",
+        ])?;
+        let app_cmd_key = format!(r"{app_key}\shell\open\command");
+        run_reg_add(&[
+            "add",
+            &app_cmd_key,
+            "/ve",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &open_cmd,
+            "/f",
+        ])?;
+
+        // 3. Capabilities + RegisteredApplications (appears in Windows Default Apps)
+        let cap_key = r"HKCU\Software\Clients\Media\MPR\Capabilities";
+        run_reg_add(&[
+            "add",
+            cap_key,
+            "/v",
+            "ApplicationName",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "MPR (Media Player Rust)",
+            "/f",
+        ])?;
+        run_reg_add(&[
+            "add",
+            cap_key,
+            "/v",
+            "ApplicationDescription",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "Ultra-lightweight Rust Media Player with 432 Hz tuning and 10-band EQ",
+            "/f",
+        ])?;
+        run_reg_add(&[
+            "add",
+            r"HKCU\Software\RegisteredApplications",
+            "/v",
+            "MPR",
+            "/t",
+            "REG_SZ",
+            "/d",
+            r"Software\Clients\Media\MPR\Capabilities",
+            "/f",
+        ])?;
+
+        // 4. Register all supported audio & video extensions
+        let assoc_key = r"HKCU\Software\Clients\Media\MPR\Capabilities\FileAssociations";
+        let mut count = 0usize;
+        for ext in AUDIO_EXTS.iter().chain(VIDEO_EXTS.iter()) {
+            let dot_ext = format!(".{ext}");
+            let open_with_key = format!(r"HKCU\Software\Classes\{dot_ext}\OpenWithProgids");
+            run_reg_add(&[
+                "add",
+                &open_with_key,
+                "/v",
+                "MPR.MediaFile",
+                "/t",
+                "REG_NONE",
+                "/f",
+            ])?;
+            run_reg_add(&[
+                "add",
+                assoc_key,
+                "/v",
+                &dot_ext,
+                "/t",
+                "REG_SZ",
+                "/d",
+                "MPR.MediaFile",
+                "/f",
+            ])?;
+            count += 1;
+        }
+
+        // 5. Notify Windows Explorer of association changes
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SHChangeNotify(
+                w_event_id: i32,
+                u_flags: u32,
+                dw_item1: *const std::ffi::c_void,
+                dw_item2: *const std::ffi::c_void,
+            );
+        }
+        unsafe {
+            // SHCNE_ASSOCCHANGED = 0x08000000, SHCNF_IDLIST = 0x0000
+            SHChangeNotify(0x0800_0000, 0x0000, std::ptr::null(), std::ptr::null());
+        }
+
+        return Ok(format!(
+            "Registered {count} audio & video formats in Windows for MPR"
+        ));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok("File association registration is only supported on Windows".to_string())
+    }
+}
+
+#[tauri::command]
+fn open_default_apps_settings() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg("ms-settings:defaultapps")
+            .spawn()
+            .map_err(|e| format!("Failed to open Windows Default Apps: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1098,6 +1302,17 @@ fn apply_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<bool, 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let items = collect_media_items_from_args(app, argv.iter().skip(1));
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            if !items.is_empty() {
+                let _ = app.emit("mpr://open-files", items);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
@@ -1121,6 +1336,8 @@ pub fn run() {
             import_playlist,
             export_playlist,
             get_startup_files,
+            register_file_associations,
+            open_default_apps_settings,
             reveal_in_explorer,
             delete_media_file,
             save_screenshot,

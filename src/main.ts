@@ -1,4 +1,5 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { AudioEngine } from "./audioEngine";
@@ -2482,6 +2483,21 @@ function bindEvents() {
   $<HTMLInputElement>("setting-432hz").addEventListener("change", (e) =>
     setTuning432Hz((e.target as HTMLInputElement).checked)
   );
+  $("btn-register-assoc").addEventListener("click", async () => {
+    try {
+      const msg = await invoke<string>("register_file_associations");
+      showOsd(msg);
+    } catch (err) {
+      showOsd(`Registration failed: ${err}`);
+    }
+  });
+  $("btn-open-default-apps").addEventListener("click", async () => {
+    try {
+      await invoke("open_default_apps_settings");
+    } catch (err) {
+      showOsd(`Could not open Default Apps: ${err}`);
+    }
+  });
   $<HTMLInputElement>("setting-resume").addEventListener("change", (e) => {
     settings.resumePlayback = (e.target as HTMLInputElement).checked;
     saveSettings(settings);
@@ -2695,6 +2711,13 @@ async function bootstrap() {
   if (persistedPaths.length > 0) {
     invoke("authorize_media_paths", { paths: persistedPaths }).catch(() => {});
   }
+
+  // Listen for files opened via OS double-click when MPR is already running (Single Instance)
+  listen<MediaItem[]>("mpr://open-files", (event) => {
+    if (Array.isArray(event.payload) && event.payload.length > 0) {
+      enqueueAndPlay(event.payload, 0);
+    }
+  }).catch(() => {});
 
   // Handle OS CLI / "Open with" startup arguments (Resolves AUD-008)
   try {

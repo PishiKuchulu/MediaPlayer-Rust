@@ -75,3 +75,14 @@ test("432 Hz tuning uses exact 432/440 ratio, defaultPlaybackRate, and 1x speed 
   assert.ok(html.includes('id="eq-432hz"'));
   assert.ok(html.includes('id="hz432-badge"'));
 });
+
+test("OS double-click integration: fileAssociations, single-instance, and HKCU registration", () => {
+  const conf = JSON.parse(fs.readFileSync(path.join(ROOT, "src-tauri/tauri.conf.json"), "utf8"));
+  const allExts = (conf.bundle.fileAssociations ?? []).flatMap((a) => a.ext ?? []);
+  assert.ok(allExts.includes("mp3") && allExts.includes("flac") && allExts.includes("mp4") && allExts.includes("mkv"));
+  const libRs = fs.readFileSync(path.join(ROOT, "src-tauri/src/lib.rs"), "utf8");
+  const mainTs = fs.readFileSync(path.join(ROOT, "src/main.ts"), "utf8");
+  assert.ok(libRs.includes("tauri_plugin_single_instance::init"));
+  assert.ok(libRs.includes("register_file_associations"));
+  assert.ok(mainTs.includes("mpr://open-files"));
+});
