@@ -4,6 +4,7 @@ use lofty::prelude::Accessor;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
 use walkdir::WalkDir;
@@ -957,6 +958,24 @@ fn export_playlist(path: String, name: String, items: Vec<MediaItem>) -> Result<
 // OS Integration: CLI Args, Explorer Reveal, Recycle Bin Delete, Screenshots, Theme
 // ============================================================================
 
+struct PendingOpenFiles(Mutex<Vec<MediaItem>>);
+
+fn push_pending_open_files(app: &AppHandle, items: Vec<MediaItem>) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    let state = app.state::<PendingOpenFiles>();
+    let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut added = false;
+    for item in items {
+        if !guard.iter().any(|existing| existing.path == item.path) {
+            guard.push(item);
+            added = true;
+        }
+    }
+    added
+}
+
 fn collect_media_items_from_args<I, S>(app: &AppHandle, args: I) -> Vec<MediaItem>
 where
     I: IntoIterator<Item = S>,
@@ -979,7 +998,9 @@ where
 
 #[tauri::command]
 fn get_startup_files(app: AppHandle) -> Vec<MediaItem> {
-    collect_media_items_from_args(&app, std::env::args().skip(1))
+    let state = app.state::<PendingOpenFiles>();
+    let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
 }
 
 #[cfg(target_os = "windows")]
@@ -1038,6 +1059,17 @@ fn register_file_associations() -> Result<String, String> {
         ])?;
         run_reg_add(&[
             "add",
+            r"HKCU\Software\Classes\MPR.MediaFile\shell\open",
+            "/v",
+            "MultiSelectModel",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "Player",
+            "/f",
+        ])?;
+        run_reg_add(&[
+            "add",
             r"HKCU\Software\Classes\MPR.MediaFile\shell\open\command",
             "/ve",
             "/t",
@@ -1058,6 +1090,18 @@ fn register_file_associations() -> Result<String, String> {
             "REG_SZ",
             "/d",
             "MPR (Media Player Rust)",
+            "/f",
+        ])?;
+        let app_open_key = format!(r"{app_key}\shell\open");
+        run_reg_add(&[
+            "add",
+            &app_open_key,
+            "/v",
+            "MultiSelectModel",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "Player",
             "/f",
         ])?;
         let app_cmd_key = format!(r"{app_key}\shell\open\command");
@@ -1302,6 +1346,7 @@ fn apply_window_theme(window: tauri::WebviewWindow, dark: bool) -> Result<bool, 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(PendingOpenFiles(Mutex::new(Vec::new())))
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let items = collect_media_items_from_args(app, argv.iter().skip(1));
             if let Some(window) = app.get_webview_window("main") {
@@ -1309,12 +1354,16 @@ pub fn run() {
                 let _ = window.show();
                 let _ = window.set_focus();
             }
-            if !items.is_empty() {
-                let _ = app.emit("mpr://open-files", items);
+            if push_pending_open_files(app, items) {
+                let _ = app.emit("mpr://open-files", ());
             }
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            let startup_items =
+                collect_media_items_from_args(app.handle(), std::env::args().skip(1));
+            push_pending_open_files(app.handle(), startup_items);
+
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_theme(Some(tauri::Theme::Dark));
                 #[cfg(target_os = "windows")]

@@ -2712,22 +2712,58 @@ async function bootstrap() {
     invoke("authorize_media_paths", { paths: persistedPaths }).catch(() => {});
   }
 
-  // Listen for files opened via OS double-click when MPR is already running (Single Instance)
-  listen<MediaItem[]>("mpr://open-files", (event) => {
-    if (Array.isArray(event.payload) && event.payload.length > 0) {
-      enqueueAndPlay(event.payload, 0);
+  // Handle OS multi-file opens (cold-start + Windows Explorer multi-select burst batching)
+  const OS_MULTI_OPEN_BURST_MS = 1200;
+  let lastOsOpenBatchMs = 0;
+  let drainingOsFiles = false;
+
+  const handleOsOpenedFiles = (items: MediaItem[]) => {
+    if (!items || items.length === 0) return;
+    const now = Date.now();
+    const isBurstAppend =
+      lastOsOpenBatchMs > 0 &&
+      now - lastOsOpenBatchMs <= OS_MULTI_OPEN_BURST_MS &&
+      state.queue.length > 0;
+    lastOsOpenBatchMs = now;
+
+    if (isBurstAppend) {
+      const existing = new Set(state.queue.map((q) => q.path));
+      const fresh = items.filter((item) => !existing.has(item.path));
+      if (fresh.length > 0) {
+        state.queue.push(...fresh);
+        saveMediaList("queue", state.queue);
+        updateBadges();
+        renderQueue();
+        showOsd(`Queue: ${state.queue.length} track(s)`);
+      }
+    } else {
+      enqueueAndPlay(items, 0);
     }
+  };
+
+  const drainPendingOsFiles = async () => {
+    if (drainingOsFiles) return;
+    drainingOsFiles = true;
+    try {
+      while (true) {
+        const batch = await invoke<MediaItem[]>("get_startup_files");
+        if (!Array.isArray(batch) || batch.length === 0) break;
+        handleOsOpenedFiles(batch);
+      }
+    } catch {
+      // Ignore
+    } finally {
+      drainingOsFiles = false;
+    }
+  };
+
+  // Register listener BEFORE initial drain so zero files are lost during startup
+  await listen("mpr://open-files", () => {
+    drainPendingOsFiles();
   }).catch(() => {});
 
-  // Handle OS CLI / "Open with" startup arguments (Resolves AUD-008)
-  try {
-    const startupFiles = await invoke<MediaItem[]>("get_startup_files");
-    if (startupFiles.length > 0) {
-      enqueueAndPlay(startupFiles, 0);
-    }
-  } catch {
-    // Ignore
-  }
+  // Drain any files passed via CLI / "Open with" / multi-select Enter during cold start
+  await drainPendingOsFiles();
 
   // Async background library scan
   rescanAllLibraries();
